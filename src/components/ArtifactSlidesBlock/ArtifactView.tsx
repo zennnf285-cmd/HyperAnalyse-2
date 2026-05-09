@@ -191,7 +191,7 @@ export function ArtifactView({
     } finally {
       setIsExporting(false);
     }
-  }, [data, artifactId, version]);
+  }, [data, artifactId, version, displayTitle]);
 
   if (isLoading && !data) {
     return (
