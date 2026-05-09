@@ -46,9 +46,18 @@ async function fetchArtifact(
     cache.set(key, { data: body.artifact });
     return body.artifact;
   })().catch((err) => {
-    cache.set(key, {
-      error: err instanceof Error ? err.message : String(err),
-    });
+    // Don't pollute the cache when the request was simply cancelled — we want
+    // a future caller to be able to retry rather than reading a stale abort.
+    const aborted =
+      (err instanceof DOMException && err.name === "AbortError") ||
+      signal?.aborted === true;
+    if (!aborted) {
+      cache.set(key, {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } else {
+      cache.delete(key);
+    }
     throw err;
   });
 
@@ -67,63 +76,46 @@ export interface UseSlidesArtifactState {
  * Fetches `/api/artifact/[artifactId]?version=...` and returns
  * `{ data, isLoading, error }`. Results are cached by `${artifactId}:${version}`
  * so repeated mounts (e.g. opening the artifact panel) don't re-fetch.
+ *
+ * State is derived from the module-level `cache` Map plus a render-tick
+ * counter — we never call `setState` synchronously inside an effect.
  */
 export function useSlidesArtifact(
   artifactId: string,
   version: string,
 ): UseSlidesArtifactState {
-  const [tick, setTick] = useState(0);
-  const [data, setData] = useState<StoredSlidesArtifact | null>(() => {
-    const key = cacheKey(artifactId, version);
-    return cache.get(key)?.data ?? null;
-  });
-  const [error, setError] = useState<string | null>(null);
-  const [isLoading, setIsLoading] = useState<boolean>(() => {
-    const key = cacheKey(artifactId, version);
-    return !cache.get(key)?.data;
-  });
+  const [, setTick] = useState(0);
   const cancelRef = useRef<AbortController | null>(null);
 
+  const key = artifactId && version ? cacheKey(artifactId, version) : null;
+  const entry = key ? cache.get(key) : undefined;
+  const data = entry?.data ?? null;
+  const error = entry?.error ?? null;
+  const isLoading = Boolean(key) && !data && !error;
+
   useEffect(() => {
-    if (!artifactId || !version) {
-      setData(null);
-      setError(null);
-      setIsLoading(false);
-      return;
-    }
-    const key = cacheKey(artifactId, version);
-    const cached = cache.get(key);
-    if (cached?.data) {
-      setData(cached.data);
-      setIsLoading(false);
-      setError(null);
-      return;
-    }
-    setIsLoading(true);
-    setError(null);
-    const controller = new AbortController();
+    if (!key || data || error) return;
     cancelRef.current?.abort();
+    const controller = new AbortController();
     cancelRef.current = controller;
     fetchArtifact(artifactId, version, controller.signal)
-      .then((artifact) => {
-        if (controller.signal.aborted) return;
-        setData(artifact);
-        setIsLoading(false);
+      .then(() => {
+        if (!controller.signal.aborted) setTick((t) => t + 1);
       })
-      .catch((err: unknown) => {
-        if (controller.signal.aborted) return;
-        setError(err instanceof Error ? err.message : String(err));
-        setIsLoading(false);
+      .catch(() => {
+        if (!controller.signal.aborted) setTick((t) => t + 1);
       });
-    return () => controller.abort();
-  }, [artifactId, version, tick]);
+    return () => {
+      controller.abort();
+    };
+  }, [key, artifactId, version, data, error]);
 
   return {
     data,
     isLoading,
     error,
     reload: () => {
-      cache.delete(cacheKey(artifactId, version));
+      if (key) cache.delete(key);
       setTick((t) => t + 1);
     },
   };
